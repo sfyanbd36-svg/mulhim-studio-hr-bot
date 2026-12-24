@@ -34,6 +34,7 @@ import channel_digest
 import match_feed as feed
 import storage
 import wa_broadcast
+import report_tool
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
@@ -3774,6 +3775,187 @@ async def refuse_non_admin(update: Update):
     await update.message.reply_text("هذا الأمر للإدارة بس.")
 
 
+def report_status_label(status):
+    return {
+        "open": "جديد",
+        "in_review": "قيد المراجعة",
+        "resolved": "تم الحل",
+        "dismissed": "مرفوض",
+    }.get(status, status)
+
+
+def report_buttons(report_id):
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("قيد المراجعة", callback_data="report:review:{id}".format(id=report_id)),
+            InlineKeyboardButton("تم الحل", callback_data="report:resolve:{id}".format(id=report_id)),
+            InlineKeyboardButton("رفض", callback_data="report:dismiss:{id}".format(id=report_id)),
+        ]
+    ])
+
+
+async def report_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = " ".join(context.args).strip()
+    if not raw:
+        await update.message.reply_text(
+            "استخدم الأمر بهذا الشكل:\n"
+            "/report الرابط-او-معرّف-الصفحة | سبب البلاغ وتفاصيله"
+        )
+        return
+    if "|" in raw:
+        page_ref, details = raw.split("|", 1)
+    else:
+        parts = raw.split(maxsplit=1)
+        page_ref = parts[0]
+        details = parts[1] if len(parts) > 1 else "بلاغ عام"
+    page_ref = page_ref.strip()
+    details = details.strip()
+    if not page_ref or len(page_ref) > 500:
+        await update.message.reply_text("أرسل رابطاً أو معرّف صفحة واضحاً.")
+        return
+
+    admins = get_admin_chat_ids()
+    assigned_to = str(admins[0]) if admins else ""
+    user = update.effective_user
+    name = " ".join(part for part in (user.first_name, user.last_name) if part).strip()
+    report = report_tool.create_report(
+        page_ref,
+        details,
+        user.id,
+        name or user.username or str(user.id),
+        assigned_to,
+    )
+    await update.message.reply_text(
+        "تم تسجيل البلاغ #{id}\n"
+        "المنصة: {platform}\n"
+        "التصنيف الآلي: {category}\n"
+        "الأولوية: {priority}\n"
+        "الحالة: {status}".format(
+            id=report["report_id"],
+            platform=report["platform"],
+            category=report["category"],
+            priority=report["priority"],
+            status=report_status_label(report["status"]),
+        )
+    )
+    if admins:
+        notification = (
+            "بلاغ جديد #{id}\n"
+            "المنصة: {platform} | التصنيف: {category} | الأولوية: {priority}\n"
+            "الصفحة: {page}\n"
+            "التفاصيل: {details}\n"
+            "المبلغ: {reporter} ({reporter_id})"
+        ).format(
+            id=report["report_id"],
+            platform=report["platform"],
+            category=report["category"],
+            priority=report["priority"],
+            page=report["page_ref"],
+            details=report["details"] or "-",
+            reporter=report["reporter_name"],
+            reporter_id=report["reporter_id"],
+        )
+        for admin_id in admins:
+            try:
+                await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=notification,
+                    reply_markup=report_buttons(report["report_id"]),
+                )
+            except Exception:
+                logger.warning("Report notification to %s failed", admin_id, exc_info=True)
+
+
+async def reports_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await refuse_non_admin(update)
+        return
+    status = context.args[0].strip().lower() if context.args else None
+    if status not in (None, "open", "in_review", "resolved", "dismissed"):
+        await update.message.reply_text("الحالات المتاحة: open، in_review، resolved، dismissed")
+        return
+    reports = report_tool.list_reports(status=status)
+    if not reports:
+        await update.message.reply_text("ماكو بلاغات بهذه الحالة.")
+        return
+    blocks = []
+    for report in reversed(reports):
+        blocks.append(
+            "#{id} | {priority} | {platform} | {category} | {status}\n"
+            "{page}\n{details}".format(
+                id=report["report_id"],
+                priority=report["priority"],
+                platform=report["platform"],
+                category=report["category"],
+                status=report_status_label(report["status"]),
+                page=report["page_ref"],
+                details=report["details"] or "-",
+            )
+        )
+    await update.message.reply_text(
+        "البلاغات:\n\n" + "\n\n".join(blocks),
+        reply_markup=InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "تفاصيل آخر بلاغ",
+                    callback_data="report:view:{id}".format(id=reports[-1]["report_id"]),
+                )
+            ]
+        ]),
+    )
+
+
+async def report_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not is_admin(update.effective_user.id):
+        if query:
+            await query.answer("هذا الإجراء للإدارة فقط.", show_alert=True)
+        return
+    await query.answer()
+    match = re.match(r"^report:(view|review|resolve|dismiss):(\d+)$", query.data or "")
+    if not match:
+        return
+    action, report_id = match.group(1), match.group(2)
+    report = report_tool.get_report(report_id)
+    if report is None:
+        await query.edit_message_text("البلاغ غير موجود.")
+        return
+    if action == "view":
+        text = (
+            "بلاغ #{id}\nالمنصة: {platform}\nالتصنيف: {category}\n"
+            "الأولوية: {priority}\nالحالة: {status}\nالصفحة: {page}\n"
+            "التفاصيل: {details}\nالمسؤول: {assigned}\nالتحديث: {updated}"
+        ).format(
+            id=report["report_id"],
+            platform=report["platform"],
+            category=report["category"],
+            priority=report["priority"],
+            status=report_status_label(report["status"]),
+            page=report["page_ref"],
+            details=report["details"] or "-",
+            assigned=report["assigned_to"] or "-",
+            updated=report["updated_at"],
+        )
+        await query.edit_message_text(text, reply_markup=report_buttons(report_id))
+        return
+    status = {
+        "review": "in_review",
+        "resolve": "resolved",
+        "dismiss": "dismissed",
+    }[action]
+    report_tool.update_report(
+        report_id,
+        status,
+        resolution="إجراء آلي معتمد من الإدارة" if status == "resolved" else "",
+        assigned_to=str(update.effective_user.id),
+    )
+    await query.edit_message_text(
+        "تم تحديث البلاغ #{id} إلى: {status}".format(
+            id=report_id, status=report_status_label(status)
+        )
+    )
+
+
 def pack_blocks(header, blocks, max_chars=3900):
     messages = []
     current = header
@@ -3798,6 +3980,8 @@ async def admin_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/find [كلمة] - بحث بالاسم او الهاتف او الوظيفة\n"
         "/reply [معرّف] [نص] - رد على متقدم\n"
         "/stats - عدد الطلبات لكل وظيفة\n"
+        "/report [رابط|معرّف الصفحة] | [التفاصيل] - تسجيل بلاغ وحله آلياً حسب النوع\n"
+        "/reports [open|in_review|resolved|dismissed] - عرض البلاغات وإدارتها\n"
         "/companies - الشركات المسجلة\n"
         "/curatejob - نشر وظيفة مختارة (من بحثك، بدون تسجيل شركة + ايميل للإرسال التلقائي)\n"
         "/curatejobs - ادارة الوظائف المختارة\n"
@@ -4699,6 +4883,8 @@ CONVERSATION_FALLBACKS = [
     CommandHandler("mycv", mycv_start),
     CommandHandler("start", start),
     CommandHandler("help", help_command),
+    CommandHandler("report", report_page),
+    CommandHandler("reports", reports_command),
     CommandHandler("jobs", jobs),
     CommandHandler("contact", contact),
     CommandHandler("admin", admin_help),
@@ -4876,6 +5062,11 @@ def register_handlers(application):
     application.add_handler(verify_conversation)
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("report", report_page))
+    application.add_handler(CommandHandler("reports", reports_command))
+    application.add_handler(
+        CallbackQueryHandler(report_callback, pattern=r"^report:")
+    )
     application.add_handler(CommandHandler("jobs", jobs))
     application.add_handler(
         CallbackQueryHandler(jobs_page, pattern=r"^jobspage:\d+$")

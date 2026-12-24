@@ -42,6 +42,11 @@ PAGE = """<!DOCTYPE html>
   .ctrack {{ flex:1; background:#16223a; border-radius:99px; height:16px; overflow:hidden; }}
   .cbar {{ height:100%; background:linear-gradient(90deg,var(--accent),#818cf8); border-radius:99px; min-width:3px; }}
   .cval {{ width:30px; text-align:center; color:var(--txt); font-weight:600; }}
+  .priority {{ display:inline-block; padding:2px 8px; border-radius:99px; font-size:12px; }}
+  .critical {{ background:#450a0a; color:#f87171; }}
+  .high {{ background:#431407; color:#fb923c; }}
+  .medium {{ background:#422006; color:#facc15; }}
+  .low {{ background:#14532d; color:#4ade80; }}
 </style>
 </head>
 <body>
@@ -55,7 +60,12 @@ PAGE = """<!DOCTYPE html>
   <div class="card"><div class="num">{apps}</div><div class="lbl">متقدمين</div></div>
   <div class="card"><div class="num">{apps_week}</div><div class="lbl">آخر 7 أيام</div></div>
   <div class="card"><div class="num">{users}</div><div class="lbl">مستخدمين</div></div>
+  <div class="card"><div class="num">{reports_open}</div><div class="lbl">بلاغات جديدة</div></div>
+  <div class="card"><div class="num">{reports_critical}</div><div class="lbl">بلاغات حرجة</div></div>
 </div>
+
+<h2>بلاغات الصفحات</h2>
+{reports_table}
 
 <h2>الشركات</h2>
 {companies_table}
@@ -102,6 +112,13 @@ def build_page():
     apps = fetch(
         "SELECT job, company, timestamp FROM applicants ORDER BY timestamp DESC"
     )
+    try:
+        reports = fetch(
+            "SELECT report_id, platform, page_ref, category, priority, details, status, assigned_to, created_at "
+            "FROM page_reports ORDER BY report_id DESC"
+        )
+    except sqlite3.OperationalError:
+        reports = []
     users_count = len(fetch("SELECT user_id FROM users"))
     jobs_active = sum(1 for j in jobs if str(j["active"]) == "1")
     jobs_closed = len(jobs) - jobs_active
@@ -184,6 +201,44 @@ def build_page():
     )
     chart = '<div class="chart">{}</div>'.format(bars)
 
+    reports_open = sum(1 for row in reports if row["status"] == "open")
+    reports_critical = sum(
+        1 for row in reports
+        if row["priority"] == "critical" and row["status"] not in ("resolved", "dismissed")
+    )
+    if reports:
+        report_rows = "".join(
+            "<tr>"
+            "<td>#{id}</td>"
+            "<td>{platform}</td>"
+            "<td>{page}</td>"
+            "<td>{category}</td>"
+            "<td><span class=\"priority {priority}\">{priority_label}</span></td>"
+            "<td>{status}</td>"
+            "</tr>".format(
+                id=esc(row["report_id"]),
+                platform=esc(row["platform"]),
+                page=esc(row["page_ref"]),
+                category=esc(row["category"]),
+                priority=esc(row["priority"]),
+                priority_label=esc(row["priority"]),
+                status=esc({
+                    "open": "جديد",
+                    "in_review": "قيد المراجعة",
+                    "resolved": "تم الحل",
+                    "dismissed": "مرفوض",
+                }.get(row["status"], row["status"])),
+            )
+            for row in reports[:25]
+        )
+        reports_table = (
+            "<table><tr><th>#</th><th>المنصة</th><th>الصفحة</th>"
+            "<th>التصنيف</th><th>الأولوية</th><th>الحالة</th></tr>"
+            "{rows}</table>".format(rows=report_rows)
+        )
+    else:
+        reports_table = '<div class="empty">ماكو بلاغات بعد</div>'
+
     return PAGE.format(
         stamp=datetime.now().strftime("%Y-%m-%d %H:%M"),
         companies=len(companies),
@@ -192,6 +247,9 @@ def build_page():
         apps=len(apps),
         apps_week=apps_week,
         users=users_count,
+        reports_open=reports_open,
+        reports_critical=reports_critical,
+        reports_table=reports_table,
         companies_table=companies_table,
         jobs_table=jobs_table,
         top_table=top_table,
